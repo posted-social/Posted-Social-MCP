@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Posted Social MCP Abilities
- * Description: Exposes site content, SEO data, structure, and Bricks Builder content to AI via MCP.
- * Version: 2.10
+ * Description: Exposes site content, SEO data, structure, Bricks Builder content, and theme files to AI via MCP.
+ * Version: 2.11
  * Author: Posted Social
  */
 
@@ -1670,5 +1670,350 @@ function ps_update_post_execute( $input ) {
         'message'           => empty( $updated )
             ? sprintf( 'No fields were changed for post %d.', $post_id )
             : sprintf( 'Updated %d field(s) for post %d: %s.', count( $updated ), $post_id, implode( ', ', $updated ) ),
+    );
+}
+
+// ─── Theme Files ────────────────────────────────────────────────────────────
+//
+// Three abilities for reading and editing the active theme (or its parent):
+//   postedsocial/list-theme-files   List text files with size, modified time, SHA-1.
+//   postedsocial/read-theme-file    Read one file.
+//   postedsocial/write-theme-file   Create or replace one file. Off on production unless
+//                                   POSTED_SOCIAL_MCP_THEME_WRITES is true in wp-config.php.
+// All three require an administrator (manage_options).
+
+const PS_THEME_TEXT_EXT  = array( 'php', 'css', 'scss', 'js', 'json', 'txt', 'md', 'html', 'svg', 'xml', 'twig' );
+const PS_THEME_SKIP_DIRS = array( '.git', 'node_modules', 'vendor', '.github', '.idea', '.vscode' );
+const PS_THEME_MAX_READ  = 524288; // 512 KB per file.
+const PS_THEME_MAX_LIST  = 2000;
+
+add_action( 'wp_abilities_api_init', 'ps_register_theme_file_abilities' );
+
+function ps_register_theme_file_abilities() {
+    $theme_input = array(
+        'type'        => 'string',
+        'enum'        => array( 'active', 'parent' ),
+        'default'     => 'active',
+        'description' => '"active" is the theme in use (the child theme). "parent" is its parent theme.',
+    );
+
+    // 15. List theme files
+    wp_register_ability(
+        'postedsocial/list-theme-files',
+        array(
+            'category'            => 'postedsocial',
+            'label'               => 'List Theme Files',
+            'description'         => 'Lists text files in the active theme (or its parent) with size, last-modified time, and SHA-1. Skips .git, node_modules, and vendor. Optional: theme ("active" or "parent"), path (a subfolder to list). Administrators only.',
+            'input_schema'        => array(
+                'type'       => 'object',
+                'properties' => array(
+                    'theme' => $theme_input,
+                    'path'  => array( 'type' => 'string', 'description' => 'Subfolder relative to the theme root, such as "template-parts". Omit for the whole theme.', 'default' => '' ),
+                ),
+            ),
+            'output_schema'       => array(
+                'type'       => 'object',
+                'properties' => array(
+                    'theme' => array( 'type' => 'object' ), 'root' => array( 'type' => 'string' ),
+                    'files' => array( 'type' => 'array' ), 'total' => array( 'type' => 'integer' ),
+                    'truncated' => array( 'type' => 'boolean' ),
+                ),
+            ),
+            'permission_callback' => 'ps_theme_files_permission',
+            'execute_callback'    => 'ps_list_theme_files_execute',
+            'meta'                => array(
+                'annotations' => array( 'readonly' => true, 'destructive' => false, 'idempotent' => true ),
+                'mcp'         => array( 'public' => true ),
+            ),
+        )
+    );
+
+    // 16. Read theme file
+    wp_register_ability(
+        'postedsocial/read-theme-file',
+        array(
+            'category'            => 'postedsocial',
+            'label'               => 'Read Theme File',
+            'description'         => 'Returns the full text of one theme file with its size, last-modified time, and SHA-1 (pass the SHA-1 to write-theme-file as expected_sha1). Required: path, relative to the theme root (e.g. "front-page.php" or "css/radius.css"). Optional: theme ("active" or "parent"). Files over 512 KB are refused. Administrators only.',
+            'input_schema'        => array(
+                'type'       => 'object',
+                'properties' => array(
+                    'path'  => array( 'type' => 'string', 'description' => 'File path relative to the theme root. Required.' ),
+                    'theme' => $theme_input,
+                ),
+                'required' => array( 'path' ),
+            ),
+            'output_schema'       => array(
+                'type'       => 'object',
+                'properties' => array(
+                    'path' => array( 'type' => 'string' ), 'theme' => array( 'type' => 'string' ),
+                    'content' => array( 'type' => 'string' ), 'size' => array( 'type' => 'integer' ),
+                    'modified' => array( 'type' => 'string' ), 'sha1' => array( 'type' => 'string' ),
+                ),
+            ),
+            'permission_callback' => 'ps_theme_files_permission',
+            'execute_callback'    => 'ps_read_theme_file_execute',
+            'meta'                => array(
+                'annotations' => array( 'readonly' => true, 'destructive' => false, 'idempotent' => true ),
+                'mcp'         => array( 'public' => true ),
+            ),
+        )
+    );
+
+    // 17. Write theme file
+    wp_register_ability(
+        'postedsocial/write-theme-file',
+        array(
+            'category'            => 'postedsocial',
+            'label'               => 'Write Theme File',
+            'description'         => 'Creates or replaces one text file in the active theme (or its parent) and backs up the old version first. PHP is syntax-checked before saving; a file with a parse error is refused. Allowed on non-production sites only, unless POSTED_SOCIAL_MCP_THEME_WRITES is true in wp-config.php. Required: path, content. Optional: theme ("active" or "parent"); expected_sha1 (from read-theme-file; refused if the file changed since); create (true to allow a new file). Returns the new SHA-1 and the backup location. Administrators only.',
+            'input_schema'        => array(
+                'type'       => 'object',
+                'properties' => array(
+                    'path'          => array( 'type' => 'string', 'description' => 'File path relative to the theme root. Required.' ),
+                    'content'       => array( 'type' => 'string', 'description' => 'The full new file content. Required.' ),
+                    'theme'         => $theme_input,
+                    'expected_sha1' => array( 'type' => 'string', 'description' => 'SHA-1 of the version you read. The write is refused if the file has changed since.', 'default' => '' ),
+                    'create'        => array( 'type' => 'boolean', 'description' => 'Allow creating a file that does not exist yet.', 'default' => false ),
+                ),
+                'required' => array( 'path', 'content' ),
+            ),
+            'output_schema'       => array(
+                'type'       => 'object',
+                'properties' => array(
+                    'success' => array( 'type' => 'boolean' ), 'path' => array( 'type' => 'string' ),
+                    'created' => array( 'type' => 'boolean' ), 'bytes' => array( 'type' => 'integer' ),
+                    'sha1' => array( 'type' => 'string' ), 'backup' => array( 'type' => 'string' ),
+                ),
+            ),
+            'permission_callback' => 'ps_theme_files_permission',
+            'execute_callback'    => 'ps_write_theme_file_execute',
+            'meta'                => array(
+                'annotations' => array( 'readonly' => false, 'destructive' => true, 'idempotent' => true ),
+                'mcp'         => array( 'public' => true ),
+            ),
+        )
+    );
+}
+
+// ─── Theme Files: Helpers ───────────────────────────────────────────────────
+
+function ps_theme_files_permission() {
+    return current_user_can( 'manage_options' );
+}
+
+function ps_theme_which( $input ) {
+    return ( isset( $input['theme'] ) && 'parent' === $input['theme'] ) ? 'parent' : 'active';
+}
+
+function ps_theme_root( $which ) {
+    $root = ( 'parent' === $which ) ? get_template_directory() : get_stylesheet_directory();
+    return wp_normalize_path( untrailingslashit( realpath( $root ) ) );
+}
+
+/**
+ * Turns a path relative to the theme root into an absolute path, or returns a
+ * WP_Error if it leaves the theme folder or isn't an allowed text file type.
+ */
+function ps_theme_resolve( $relative, $which, $must_exist ) {
+    $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
+
+    if ( '' === $relative || false !== strpos( $relative, '..' ) || preg_match( '#(^|/)\.#', $relative ) ) {
+        return new WP_Error( 'ps_bad_path', 'Use a path relative to the theme folder, with no ".." and no hidden files.' );
+    }
+
+    $ext = strtolower( pathinfo( $relative, PATHINFO_EXTENSION ) );
+    if ( ! in_array( $ext, PS_THEME_TEXT_EXT, true ) ) {
+        return new WP_Error( 'ps_bad_type', 'Only text files can be read or written: ' . implode( ', ', PS_THEME_TEXT_EXT ) . '.' );
+    }
+
+    $root = ps_theme_root( $which );
+    $path = $root . '/' . $relative;
+
+    if ( $must_exist ) {
+        $real = realpath( $path );
+        if ( false === $real || ! is_file( $real ) ) {
+            return new WP_Error( 'ps_not_found', 'File not found: ' . $relative );
+        }
+        $path = wp_normalize_path( $real );
+    }
+
+    if ( 0 !== strpos( $path, $root . '/' ) ) {
+        return new WP_Error( 'ps_outside_theme', 'That path is outside the theme folder.' );
+    }
+
+    return $path;
+}
+
+function ps_theme_info() {
+    $child  = wp_get_theme();
+    $parent = $child->parent();
+    return array(
+        'active' => array( 'name' => $child->get( 'Name' ), 'version' => $child->get( 'Version' ), 'stylesheet' => $child->get_stylesheet() ),
+        'parent' => $parent ? array( 'name' => $parent->get( 'Name' ), 'version' => $parent->get( 'Version' ), 'stylesheet' => $parent->get_stylesheet() ) : null,
+    );
+}
+
+function ps_theme_writes_allowed() {
+    if ( defined( 'POSTED_SOCIAL_MCP_THEME_WRITES' ) ) {
+        return (bool) POSTED_SOCIAL_MCP_THEME_WRITES;
+    }
+    return 'production' !== wp_get_environment_type();
+}
+
+/**
+ * Folder for backups made before each write. The folder name is random so
+ * the copies can't be guessed from the web.
+ */
+function ps_theme_backup_dir() {
+    $key = get_option( 'ps_theme_backup_key' );
+    if ( ! $key ) {
+        $key = wp_generate_password( 24, false );
+        update_option( 'ps_theme_backup_key', $key, false );
+    }
+    $uploads = wp_upload_dir();
+    $dir     = trailingslashit( $uploads['basedir'] ) . 'ps-theme-backups-' . $key;
+    if ( ! is_dir( $dir ) ) {
+        wp_mkdir_p( $dir );
+        file_put_contents( $dir . '/index.php', "<?php\n// Silence.\n" );
+        file_put_contents( $dir . '/.htaccess', "Require all denied\n" );
+    }
+    return $dir;
+}
+
+// ─── Theme Files: Callbacks ─────────────────────────────────────────────────
+
+function ps_list_theme_files_execute( $input ) {
+    $which = ps_theme_which( $input );
+    $root  = ps_theme_root( $which );
+    $start = $root;
+
+    if ( ! empty( $input['path'] ) ) {
+        $sub = trim( wp_normalize_path( $input['path'] ), '/' );
+        if ( false !== strpos( $sub, '..' ) ) {
+            return array( 'success' => false, 'error' => 'No ".." in paths.' );
+        }
+        $start = wp_normalize_path( (string) realpath( $root . '/' . $sub ) );
+        if ( ! $start || ! is_dir( $start ) || 0 !== strpos( $start . '/', $root . '/' ) ) {
+            return array( 'success' => false, 'error' => 'Folder not found in the theme: ' . $sub );
+        }
+    }
+
+    $files     = array();
+    $truncated = false;
+    $iterator  = new RecursiveIteratorIterator(
+        new RecursiveCallbackFilterIterator(
+            new RecursiveDirectoryIterator( $start, FilesystemIterator::SKIP_DOTS ),
+            function ( $current ) {
+                return ! ( $current->isDir() && in_array( $current->getFilename(), PS_THEME_SKIP_DIRS, true ) );
+            }
+        )
+    );
+
+    foreach ( $iterator as $file ) {
+        if ( ! $file->isFile() || ! in_array( strtolower( $file->getExtension() ), PS_THEME_TEXT_EXT, true ) ) {
+            continue;
+        }
+        if ( count( $files ) >= PS_THEME_MAX_LIST ) {
+            $truncated = true;
+            break;
+        }
+        $abs     = wp_normalize_path( $file->getPathname() );
+        $files[] = array(
+            'path'     => ltrim( substr( $abs, strlen( $root ) ), '/' ),
+            'size'     => $file->getSize(),
+            'modified' => gmdate( 'c', $file->getMTime() ),
+            'sha1'     => $file->getSize() <= PS_THEME_MAX_READ ? sha1_file( $abs ) : null,
+        );
+    }
+
+    usort( $files, function ( $a, $b ) { return strcmp( $a['path'], $b['path'] ); } );
+
+    return array( 'success' => true, 'theme' => ps_theme_info(), 'root' => $which, 'files' => $files, 'total' => count( $files ), 'truncated' => $truncated );
+}
+
+function ps_read_theme_file_execute( $input ) {
+    $which = ps_theme_which( $input );
+    $path  = ps_theme_resolve( $input['path'] ?? '', $which, true );
+    if ( is_wp_error( $path ) ) {
+        return array( 'success' => false, 'error' => $path->get_error_message() );
+    }
+
+    $size = filesize( $path );
+    if ( $size > PS_THEME_MAX_READ ) {
+        return array( 'success' => false, 'error' => 'File is larger than 512 KB.' );
+    }
+
+    $content = file_get_contents( $path );
+    return array(
+        'success'  => true,
+        'path'     => ltrim( wp_normalize_path( $input['path'] ), '/' ),
+        'theme'    => $which,
+        'content'  => $content,
+        'size'     => $size,
+        'modified' => gmdate( 'c', filemtime( $path ) ),
+        'sha1'     => sha1( $content ),
+    );
+}
+
+function ps_write_theme_file_execute( $input ) {
+    if ( ! ps_theme_writes_allowed() ) {
+        return array( 'success' => false, 'error' => 'Theme writes are off on this site (environment: ' . wp_get_environment_type() . '). Set POSTED_SOCIAL_MCP_THEME_WRITES to true in wp-config.php to allow them.' );
+    }
+
+    $which   = ps_theme_which( $input );
+    $content = (string) ( $input['content'] ?? '' );
+    $path    = ps_theme_resolve( $input['path'] ?? '', $which, false );
+    if ( is_wp_error( $path ) ) {
+        return array( 'success' => false, 'error' => $path->get_error_message() );
+    }
+
+    $exists = is_file( $path );
+    if ( ! $exists && empty( $input['create'] ) ) {
+        return array( 'success' => false, 'error' => 'File does not exist. Pass create: true to make a new file.' );
+    }
+    if ( $exists && ! empty( $input['expected_sha1'] ) && sha1_file( $path ) !== $input['expected_sha1'] ) {
+        return array( 'success' => false, 'error' => 'The file changed since it was read. Read it again, then retry.' );
+    }
+
+    // Refuse PHP that doesn't parse, so a typo can't take the site down.
+    if ( 'php' === strtolower( pathinfo( $path, PATHINFO_EXTENSION ) ) ) {
+        try {
+            token_get_all( $content, TOKEN_PARSE );
+        } catch ( ParseError $e ) {
+            return array( 'success' => false, 'error' => 'PHP parse error on line ' . $e->getLine() . ': ' . $e->getMessage() );
+        }
+    }
+
+    $backup = '';
+    if ( $exists ) {
+        $relative = ltrim( substr( $path, strlen( ps_theme_root( $which ) ) ), '/' );
+        $stamp    = gmdate( 'Ymd-His' );
+        $target   = ps_theme_backup_dir() . '/' . get_option( 'stylesheet' ) . '/' . $stamp . '/' . $relative . '.bak';
+        wp_mkdir_p( dirname( $target ) );
+        if ( ! copy( $path, $target ) ) {
+            return array( 'success' => false, 'error' => 'Could not back up the current file, so nothing was written.' );
+        }
+        $backup = $stamp . '/' . $relative . '.bak';
+    } else {
+        wp_mkdir_p( dirname( $path ) );
+    }
+
+    $bytes = file_put_contents( $path, $content, LOCK_EX );
+    if ( false === $bytes ) {
+        return array( 'success' => false, 'error' => 'Could not write the file. Check folder permissions.' );
+    }
+
+    if ( function_exists( 'opcache_invalidate' ) ) {
+        opcache_invalidate( $path, true );
+    }
+
+    return array(
+        'success' => true,
+        'path'    => ltrim( wp_normalize_path( $input['path'] ), '/' ),
+        'created' => ! $exists,
+        'bytes'   => $bytes,
+        'sha1'    => sha1( $content ),
+        'backup'  => $backup,
     );
 }
